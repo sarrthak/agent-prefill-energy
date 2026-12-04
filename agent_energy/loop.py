@@ -14,10 +14,25 @@ exactly the same tool observations.
 
 from __future__ import annotations
 
+import inspect
 import time
 from dataclasses import dataclass, field
 
 import torch
+
+
+def _last_logit_kwargs(model) -> dict:
+    """Ask the model for last-position logits only.
+
+    Without this, a cache-off prefill of a 23k-token context materialises
+    23k x 152k fp16 logits (~7 GB) and spends extra LM-head FLOPs that a real
+    server never runs, inflating cache-off energy.
+    """
+    params = inspect.signature(model.forward).parameters
+    for name in ("logits_to_keep", "num_logits_to_keep"):
+        if name in params:
+            return {name: 1}
+    return {}
 
 
 @dataclass
@@ -88,6 +103,7 @@ def run_task(model, cfg: TaskConfig, cache: bool, meter, device: torch.device) -
     past = None
     cached_len = 0  # number of context tokens whose K/V are in `past`
     result = TaskResult(cache=cache)
+    last_logit = _last_logit_kwargs(model)
 
     for t in range(1, cfg.turns + 1):
         context = torch.cat([context, _random_ids(cfg.delta, vocab, rng)])
@@ -101,7 +117,7 @@ def run_task(model, cfg: TaskConfig, cache: bool, meter, device: torch.device) -
         _sync(device)
         meter.start()
         t0 = time.perf_counter()
-        out = model(input_ids=new_ids, past_key_values=past, use_cache=True)
+        out = model(input_ids=new_ids, past_key_values=past, use_cache=True, **last_logit)
         _sync(device)
         prefill_s = time.perf_counter() - t0
         prefill_j = meter.stop()

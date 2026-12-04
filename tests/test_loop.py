@@ -43,3 +43,14 @@ def test_cache_does_not_change_outputs(model):
     on = run_task(model, cfg, cache=True, meter=NullMeter(), device=DEVICE)
     off = run_task(model, cfg, cache=False, meter=NullMeter(), device=DEVICE)
     assert on.generated == off.generated
+
+
+def test_prefill_keeps_only_last_logit():
+    from agent_energy.loop import _last_logit_kwargs
+    from agent_energy.models import tiny_model
+    import torch
+    model = tiny_model()
+    kw = _last_logit_kwargs(model)
+    assert kw, "model should support last-logit-only prefill"
+    out = model(input_ids=torch.randint(0, 512, (1, 64)), use_cache=True, **kw)
+    assert out.logits.shape[1] == 1
