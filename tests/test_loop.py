@@ -54,3 +54,25 @@ def test_prefill_keeps_only_last_logit():
     assert kw, "model should support last-logit-only prefill"
     out = model(input_ids=torch.randint(0, 512, (1, 64)), use_cache=True, **kw)
     assert out.logits.shape[1] == 1
+
+
+def test_disabling_sdpa_gqa_keeps_outputs():
+    """Expanding K/V heads ourselves (to avoid SDPA's math fallback) must not change results."""
+    import torch
+    import transformers.integrations.sdpa_attention as sa
+    from agent_energy.models import disable_sdpa_gqa, tiny_model
+
+    original = sa.use_gqa_in_sdpa
+    model = tiny_model().to(torch.float32)
+    model.config._attn_implementation = "sdpa"
+    ids = torch.randint(0, 512, (1, 96))
+    try:
+        sa.use_gqa_in_sdpa = lambda *a, **k: True
+        with torch.no_grad():
+            ref = model(input_ids=ids).logits
+        assert disable_sdpa_gqa()
+        with torch.no_grad():
+            new = model(input_ids=ids).logits
+    finally:
+        sa.use_gqa_in_sdpa = original
+    assert torch.allclose(ref, new, atol=1e-5)

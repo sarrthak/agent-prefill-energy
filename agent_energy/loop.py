@@ -14,6 +14,7 @@ exactly the same tool observations.
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import time
 from dataclasses import dataclass, field
@@ -33,6 +34,19 @@ def _last_logit_kwargs(model) -> dict:
         if name in params:
             return {name: 1}
     return {}
+
+
+def no_math_attention(device):
+    """Forbid SDPA's math kernel on CUDA, which materialises the full L x L
+    attention matrix. If no fused kernel can run, fail loudly instead of
+    silently measuring a memory-thrashing fallback."""
+    if getattr(device, "type", str(device)) != "cuda":
+        return contextlib.nullcontext()
+    try:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+    except ImportError:  # torch < 2.3
+        return contextlib.nullcontext()
+    return sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION])
 
 
 @dataclass
@@ -117,7 +131,8 @@ def run_task(model, cfg: TaskConfig, cache: bool, meter, device: torch.device) -
         _sync(device)
         meter.start()
         t0 = time.perf_counter()
-        out = model(input_ids=new_ids, past_key_values=past, use_cache=True, **last_logit)
+        with no_math_attention(device):
+            out = model(input_ids=new_ids, past_key_values=past, use_cache=True, **last_logit)
         _sync(device)
         prefill_s = time.perf_counter() - t0
         prefill_j = meter.stop()

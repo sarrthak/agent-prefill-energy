@@ -49,6 +49,12 @@ python run_agent_energy.py --turns 5 10 20 40 --cache on off --repeats 5
 python plot_results.py
 ```
 
+If a run stops partway (crash, Ctrl+C), add `--resume` to the same command: it keeps the finished rows and runs only the missing jobs. Jobs that run out of GPU memory are skipped and listed at the end.
+
+**Windows:** in NVIDIA Control Panel → Manage 3D settings → *CUDA - Sysmem Fallback Policy*, choose **Prefer No Sysmem Fallback**. Otherwise a job that overflows GPU memory silently spills into system RAM, runs many times slower and reports inflated energy instead of failing. Each row records `peak_mem_gb` and `prefill_tok_per_s`; prefill throughput that collapses at long contexts is the sign of a spill.
+
+**Attention kernel:** for a fresh causal prefill (every cache-off call), transformers asks PyTorch's SDPA for grouped-query attention, which on builds without the flash kernel (the Windows wheels) only the math kernel supports. The math kernel builds the full L×L score matrix (~15 GB at 23k tokens). The harness therefore expands K/V heads itself so the memory-efficient kernel runs, and forbids the math kernel during prefill on CUDA, so a fallback fails loudly instead of skewing the energy.
+
 Add `--smi-check` to step 2 to log an independent energy estimate from `nvidia-smi` alongside NVML. `--gen 0` reproduces the slide formula exactly.
 
 Outputs in `results/`:

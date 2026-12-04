@@ -29,7 +29,12 @@ FIELDS = [
     "prefill_tokens", "predicted_prefill_tokens", "tokens_match",
     "prefill_j", "decode_j", "task_j", "prefill_s", "decode_s", "task_s",
     "idle_w", "prefill_j_net", "task_j_net", "smi_task_j", "meter_mode",
+    "peak_mem_gb", "prefill_tok_per_s",
 ]
+
+
+def _is_oom(err: BaseException) -> bool:
+    return isinstance(err, torch.OutOfMemoryError) or "out of memory" in str(err).lower()
 
 
 def parse_args() -> argparse.Namespace:
@@ -50,6 +55,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--meter", choices=["auto", "counter", "power"], default="auto")
     p.add_argument("--out", default="results/agent_runs.csv")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--resume", action="store_true",
+                   help="keep rows already in --out and run only the missing (turns, cache, repeat) jobs")
     return p.parse_args()
 
 
@@ -82,23 +89,50 @@ def main() -> int:
     print(f"idle power: {idle_w:.2f} W  (meter mode: {meter.mode})")
 
     # interleave settings in a shuffled order so drift (heat, clocks) hits all of them
+    failed = []
     jobs = [(T, c, r) for r in range(args.repeats) for T in args.turns for c in args.cache]
     random.Random(args.seed).shuffle(jobs)
 
-    with out.open("w", newline="") as f, calls_path.open("w", newline="") as fc:
+    resuming = args.resume and out.exists() and calls_path.exists()
+    if resuming:
+        with out.open(newline="") as f:
+            old = list(csv.DictReader(f))
+        if old and list(old[0].keys()) != FIELDS:
+            sys.exit(f"{out} has different columns (older version?); rerun without --resume or use a new --out")
+        done = {(int(r["turns"]), r["cache"], int(r["repeat"])) for r in old}
+        jobs = [j for j in jobs if j not in done]
+        print(f"resuming: {len(done)} job(s) already in {out}, {len(jobs)} to run")
+
+    mode = "a" if resuming else "w"
+    with out.open(mode, newline="") as f, calls_path.open(mode, newline="") as fc:
         w = csv.DictWriter(f, fieldnames=FIELDS)
-        w.writeheader()
         wc = csv.writer(fc)
-        wc.writerow(["turns", "cache", "repeat", "turn", "context_len", "prefill_tokens",
-                     "prefill_j", "decode_j", "prefill_s", "decode_s"])
+        if not resuming:
+            w.writeheader()
+            wc.writerow(["turns", "cache", "repeat", "turn", "context_len", "prefill_tokens",
+                         "prefill_j", "decode_j", "prefill_s", "decode_s"])
 
         for i, (T, c, r) in enumerate(jobs, 1):
             cache = c == "on"
             cfg = TaskConfig(turns=T, c0=args.c0, delta=args.delta, gen=args.gen, seed=args.seed + r)
             if smi:
                 smi.start()
-            res = run_task(model, cfg, cache=cache, meter=meter, device=device)
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats()
+            try:
+                res = run_task(model, cfg, cache=cache, meter=meter, device=device)
+            except RuntimeError as err:  # torch.OutOfMemoryError subclasses RuntimeError
+                if not _is_oom(err):
+                    raise
+                if smi:
+                    smi.stop()
+                meter.stop()
+                torch.cuda.empty_cache()
+                failed.append((T, c, r))
+                print(f"[{i}/{len(jobs)}] T={T:>3} cache={c:<3} rep={r} OUT OF MEMORY, skipped")
+                continue
             smi_j = smi.stop() if smi else None
+            peak_gb = torch.cuda.max_memory_allocated() / 1e9 if device.type == "cuda" else 0.0
 
             predicted = prefill_tokens(T, args.c0, args.delta, args.gen, cache=cache)
             task_s = res.prefill_s + res.decode_s
@@ -114,6 +148,8 @@ def main() -> int:
                 "task_j_net": round(task_j - idle_w * task_s, 4),
                 "smi_task_j": None if smi_j is None else round(smi_j, 4),
                 "meter_mode": meter.mode,
+                "peak_mem_gb": round(peak_gb, 3),
+                "prefill_tok_per_s": round(res.prefill_tokens / res.prefill_s, 1) if res.prefill_s else None,
             }
             w.writerow(row)
             f.flush()
@@ -125,9 +161,12 @@ def main() -> int:
 
             flag = "ok" if row["tokens_match"] else "MISMATCH"
             print(f"[{i}/{len(jobs)}] T={T:>3} cache={c:<3} rep={r} prefill_tokens={res.prefill_tokens} "
-                  f"(pred {predicted}, {flag})  prefill={res.prefill_j:.2f} J  task={task_j:.2f} J  {task_s:.2f} s")
+                  f"(pred {predicted}, {flag})  prefill={res.prefill_j:.2f} J  task={task_j:.2f} J  {task_s:.2f} s  "
+                  f"{row['prefill_tok_per_s']} prefill tok/s  peak {peak_gb:.2f} GB")
 
     meter.close()
+    if failed:
+        print(f"\n{len(failed)} job(s) ran out of memory and were skipped: {failed}")
     print(f"\nwrote {out} and {calls_path}")
     return 0
 
