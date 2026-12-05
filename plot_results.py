@@ -34,10 +34,14 @@ import pandas as pd
 
 from agent_energy.predict import QWEN25_05B, prefill_flops
 
-CRIMSON = "#6D0808"
-GREY = "#8A8478"
-SAND = "#C9B79C"
-INK = "#2B2B2B"
+# Colour-blind-safe categorical slots (validated all-pairs for deutan/protan/tritan;
+# worst CVD dE 12.6). Models are drawn in neutral inks with distinct dash patterns,
+# and every series also differs by marker, so identity never rests on colour alone.
+BLUE = "#257de0"     # slot 1: prefill / cache off / measured time
+ORANGE = "#f47230"   # slot 2: decode / cache on / measured prefill energy
+AQUA = "#00b894"     # slot 3: measured whole-task energy
+INK = "#191919"      # text and two-term model
+INK2 = "#666666"     # secondary text and token model
 
 plt.rcParams.update({
     "font.family": "serif",
@@ -135,9 +139,10 @@ def main() -> int:
                   open(outdir / "fit.json", "w"), indent=2)
 
         fig, ax = plt.subplots(figsize=(5, 3.4))
-        for cache, color, label in [("off", GREY, "cache off"), ("on", CRIMSON, "cache on")]:
+        for cache, color, marker, label in [("off", BLUE, "o", "cache off"), ("on", ORANGE, "^", "cache on")]:
             d = calls[calls["cache"] == cache]
-            ax.scatter(d["flops"] / 1e12, d["prefill_s"] * 1000, s=6, alpha=0.5, color=color, label=label)
+            ax.scatter(d["flops"] / 1e12, d["prefill_s"] * 1000, s=12, marker=marker, alpha=0.6,
+                       color=color, edgecolors="white", linewidths=0.4, label=label)
         xs = np.linspace(0, calls["flops"].max() / 1e12, 50)
         ax.plot(xs, (fit["overhead_s"] + xs / fit["tflops_per_s"]) * 1000, color=INK, lw=1,
                 label=f"{fit['overhead_s']*1000:.0f} ms + FLOPs / {fit['tflops_per_s']:.0f} TFLOP/s  "
@@ -163,28 +168,40 @@ def main() -> int:
     r.to_csv(outdir / "ratios.csv", index=False)
 
     def draw_ratios(ax, small=False):
-        ms = 3 if small else 5
-        ax.plot(r["turns"], r["token_ratio"], "--", color=GREY, marker="s", ms=ms, label="prefill tokens (token model)")
-        if fit:
-            ax.plot(r["turns"], r["model_time_ratio"], ":", color=INK, marker="^", ms=ms, label="prefill time, two-term model")
-        ax.plot(r["turns"], r["time_ratio"], "-", color=INK, marker="o", ms=ms, label="prefill time, measured")
-        ax.plot(r["turns"], r["prefill_energy_ratio"], "-", color=CRIMSON, marker="o", ms=ms, label="prefill energy, measured")
-        ax.plot(r["turns"], r["task_energy_ratio"], "-", color=SAND, marker="D", ms=ms, label="whole-task energy, measured")
+        ms, lw, fs = (3.5, 1.3, 6) if small else (6, 2, 8)
+        series = [("token_ratio", "--", INK2, "s", "prefill tokens (token model)", 0),
+                  ("model_time_ratio", ":", INK, "^", "prefill time, two-term model", None),
+                  ("time_ratio", "-", BLUE, "o", "prefill time, measured", 4),
+                  ("prefill_energy_ratio", "-", ORANGE, "D", "prefill energy, measured", -6),
+                  ("task_energy_ratio", "-", AQUA, "X", "whole-task energy, measured", 4)]
+        last = r["turns"].iloc[-1]
+        for col, ls, color, marker, label, dy in series:
+            if col == "model_time_ratio" and not fit:
+                continue
+            ax.plot(r["turns"], r[col], ls, color=color, marker=marker, ms=ms, lw=lw, label=label,
+                    markeredgecolor="white", markeredgewidth=0.4)
+            if dy is not None:   # direct label at the last point, in text ink (relief for low-contrast hues)
+                v = r[col].iloc[-1]
+                ax.annotate((f"{v:.2f}" if v < 10 else f"{v:.1f}") + "\u00d7", (last, v), xytext=(5, dy), textcoords="offset points",
+                            fontsize=fs, color=INK, va="center")
+        ax.set_xlim(r["turns"].min() - 2, last * 1.17)
         ax.set_xticks(r["turns"])
         ax.set_xlabel("turns per task $T$")
         ax.set_ylabel("cache off / cache on (×)")
         ax.set_ylim(bottom=0)
 
     def draw_breakdown(ax):
+        # colour = phase (prefill / decode), hatch = cache on; white gaps separate segments
         x = np.arange(len(turns))
         w = 0.38
-        for i, (cache, hatch) in enumerate([("off", None), ("on", "///")]):
+        plt.rcParams["hatch.color"] = "white"
+        for i, (cache, hatch) in enumerate([("off", None), ("on", "////")]):
             d = s[s["cache"] == cache].set_index("turns").loc[turns]
             xi = x + (i - 0.5) * w
-            ax.bar(xi, d["prefill_j"] / 1000, w, color=CRIMSON, hatch=hatch, edgecolor="white", lw=0.5,
+            ax.bar(xi, d["prefill_j"] / 1000, w * 0.94, color=BLUE, hatch=hatch, edgecolor="white", lw=0.8,
                    label=f"prefill, cache {cache}")
-            ax.bar(xi, d["decode_j"] / 1000, w, bottom=d["prefill_j"] / 1000, color=SAND, hatch=hatch,
-                   edgecolor="white", lw=0.5, label=f"decode, cache {cache}")
+            ax.bar(xi, d["decode_j"] / 1000, w * 0.94, bottom=d["prefill_j"] / 1000, color=ORANGE, hatch=hatch,
+                   edgecolor="white", lw=0.8, label=f"decode, cache {cache}")
         ax.set_xticks(x, [str(T) for T in turns])
         ax.set_xlabel("turns per task $T$ (left bar: cache off, right: cache on)")
         ax.set_ylabel("energy per task (kJ)")
@@ -210,8 +227,9 @@ def main() -> int:
         a1.set_title("(a) cache-off / cache-on ratios", fontsize=8, loc="left")
         draw_breakdown(a2)
         a2.set_xlabel("turns per task $T$ (left bar: cache off, right: cache on)", fontsize=7)
-        a2.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=CRIMSON), plt.Rectangle((0, 0), 1, 1, color=SAND)],
-                  labels=["prefill", "decode"], fontsize=6.5, loc="upper left")
+        a2.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=BLUE), plt.Rectangle((0, 0), 1, 1, color=ORANGE),
+                           plt.Rectangle((0, 0), 1, 1, facecolor="#bbbbbb", hatch="////", edgecolor="white")],
+                  labels=["prefill", "decode", "cache on (hatched)"], fontsize=6.3, loc="upper left")
         a2.set_title("(b) energy per task (median of runs)", fontsize=8, loc="left")
         fig.tight_layout(h_pad=0.6)
         fig.savefig(outdir / "paper_figure.pdf", bbox_inches="tight")
@@ -225,7 +243,7 @@ def main() -> int:
         bcol = "j_per_token_net" if args.energy == "net" else "j_per_token"
         bs = b.groupby("batch")[bcol].median().reset_index()
         fig, ax = plt.subplots(figsize=(5, 3.4))
-        ax.plot(bs["batch"], bs[bcol] * 1000, marker="o", color=CRIMSON)
+        ax.plot(bs["batch"], bs[bcol] * 1000, marker="o", color=BLUE, lw=2, ms=7)
         ax.set_xscale("log", base=2)
         ax.set_xticks(bs["batch"], [str(v) for v in bs["batch"]])
         ax.set_xlabel("batch size")
