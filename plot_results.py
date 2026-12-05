@@ -220,7 +220,7 @@ def main() -> int:
 
     # one-column figure for the paper: (a) ratios, (b) breakdown
     with plt.rc_context({"font.size": 8, "axes.labelsize": 8, "xtick.labelsize": 7, "ytick.labelsize": 7}):
-        fig, (a1, a2) = plt.subplots(2, 1, figsize=(3.4, 3.35), gridspec_kw={"height_ratios": [1.2, 1]})
+        fig, (a1, a2) = plt.subplots(2, 1, figsize=(3.4, 2.95), gridspec_kw={"height_ratios": [1.2, 1]})
         draw_ratios(a1, small=True)
         a1.set_ylim(0, max(r["token_ratio"].max() * 1.5, 1))
         a1.legend(fontsize=6, loc="upper left", ncol=2, handlelength=1.8, columnspacing=0.8, labelspacing=0.3)
