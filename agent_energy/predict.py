@@ -49,3 +49,27 @@ def prefill_tokens(turns: int, c0: int, delta: int, gen: int = 0, cache: bool = 
 def token_ratio(turns: int, c0: int, delta: int, gen: int = 0) -> float:
     """Predicted (cache off) / (cache on) prefill-token ratio."""
     return prefill_tokens(turns, c0, delta, gen, cache=False) / prefill_tokens(turns, c0, delta, gen, cache=True)
+
+
+# --- compute model ----------------------------------------------------------
+# Token counts ignore that attention work grows with context. A call that
+# prefills n new tokens on top of a cached prefix of length a (context L = a + n)
+# does, in a decoder with `layers` layers and attention width `attn_dim`
+# (= heads * head_dim):
+#   linear work    : 2 * linear_params * n
+#   attention work : 4 * attn_dim * layers * sum_{p=a+1}^{L} p      (causal)
+# Defaults are Qwen2.5-0.5B (24 layers, 14 x 64 heads, 494M params of which
+# 151,936 x 896 are the tied embedding, which does no matmul work in prefill
+# when only the last position's logits are computed).
+
+QWEN25_05B = {"layers": 24, "attn_dim": 896, "linear_params": 494e6 - 151936 * 896}
+
+
+def prefill_flops(n_new: int, context_len: int, layers: int = 24, attn_dim: int = 896,
+                  linear_params: float = QWEN25_05B["linear_params"]) -> float:
+    """Approximate FLOPs to prefill n_new tokens when the context ends at context_len."""
+    if n_new < 0 or n_new > context_len:
+        raise ValueError("need 0 <= n_new <= context_len")
+    a, L = context_len - n_new, context_len
+    causal_pairs = L * (L + 1) / 2 - a * (a + 1) / 2
+    return 2 * linear_params * n_new + 4 * attn_dim * layers * causal_pairs

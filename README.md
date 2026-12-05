@@ -45,9 +45,12 @@ python run_baseline.py --batch 1 4 16 --repeats 5
 # 2. main experiment
 python run_agent_energy.py --turns 5 10 20 40 --cache on off --repeats 5
 
-# 3. plots and table
-python plot_results.py
+# 3. plots and table (one folder per run file)
+python plot_results.py                                   # -> results/plots_agent_runs/
+python plot_results.py --runs results/agent_runs_gen0.csv  # -> results/plots_agent_runs_gen0/
 ```
+
+`plot_results.py` takes the median over repeats, uses raw energy by default (idle subtraction needs idle power measured at true idle), lists tasks whose prefill throughput collapsed (memory spill) and leaves them out of the model fit. It also fits the two-term model, a fixed overhead per call plus prefill FLOPs at a constant rate, to every call.
 
 If a run stops partway (crash, Ctrl+C), add `--resume` to the same command: it keeps the finished rows and runs only the missing jobs. Jobs that run out of GPU memory are skipped and listed at the end.
 
@@ -65,8 +68,9 @@ Outputs in `results/`:
 | `agent_runs_calls.csv` | one row per model call |
 | `agent_runs.json` | model, GPU, driver-side meter mode, all arguments |
 | `baseline.csv` | energy per generated token by batch size |
-| `prefill_vs_turns.png`, `ratio_vs_turns.png`, `baseline.png` | figures |
-| `summary.csv`, `ratios.csv` | aggregated numbers behind the figures |
+| `plots_<run>/ratios`, `energy_breakdown`, `prefill_time_fit`, `baseline` (`.png` and `.pdf`) | figures |
+| `plots_<run>/paper_figure.pdf` | ratios + energy breakdown, sized for one column of a two-column paper |
+| `plots_<run>/summary.csv`, `ratios.csv`, `fit.json` | medians, ratios and the fitted overhead and FLOP rate |
 
 ## How the measurement works
 

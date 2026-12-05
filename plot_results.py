@@ -1,132 +1,248 @@
-"""Plot measured results against the analytical prediction.
+"""Plot measured results against the token model and the two-term (overhead + FLOPs) model.
 
-    python plot_results.py                 # reads results/agent_runs.csv (and results/baseline.csv if present)
-    python plot_results.py --energy raw    # use raw instead of idle-subtracted energy
+    python plot_results.py                                  # results/agent_runs.csv -> results/plots_agent_runs/
+    python plot_results.py --runs results/agent_runs_gen0.csv
+    python plot_results.py --energy net                     # idle-subtracted (only if idle_w is trustworthy)
 
-Writes results/prefill_vs_turns.png, results/ratio_vs_turns.png,
-results/baseline.png and results/summary.csv, and prints a Markdown table.
+Per (turns, cache) the script takes the MEDIAN over repeats, so one bad repeat
+(e.g. a run that spilled into system memory) does not move the result. Tasks
+whose prefill throughput is below --spill-frac of their group's median are also
+listed and left out of the per-call model fit.
+
+Writes into the output folder (PNG for viewing, PDF for LaTeX):
+  ratios.{png,pdf}            cache-off / cache-on: tokens, model time, measured time, prefill energy, task energy
+  energy_breakdown.{png,pdf}  prefill vs decode energy per task, cache off vs on
+  prefill_time_fit.{png,pdf}  per-call prefill time vs FLOPs with the two-term fit
+  paper_figure.pdf            ratios + energy breakdown stacked, sized for one column of a two-column paper
+  baseline.{png,pdf}          energy per generated token vs batch (if baseline.csv exists)
+  summary.csv, ratios.csv, fit.json
+and prints a Markdown table.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 
-from agent_energy.predict import token_ratio
+from agent_energy.predict import QWEN25_05B, prefill_flops
 
 CRIMSON = "#6D0808"
 GREY = "#8A8478"
+SAND = "#C9B79C"
+INK = "#2B2B2B"
+
+plt.rcParams.update({
+    "font.family": "serif",
+    "font.serif": ["Times New Roman", "Nimbus Roman", "Nimbus Roman No9 L", "STIXGeneral", "DejaVu Serif"],
+    "mathtext.fontset": "stix",
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "axes.grid": True,
+    "grid.alpha": 0.25,
+    "legend.frameon": False,
+})
 
 
-def summarize(df: pd.DataFrame, col: str) -> pd.DataFrame:
-    g = df.groupby(["turns", "cache"])
-    s = g.agg(
-        n=(col, "size"),
-        prefill_tokens=("prefill_tokens", "mean"),
-        predicted_tokens=("predicted_prefill_tokens", "first"),
-        all_tokens_match=("tokens_match", "all"),
-        prefill_j=(col, "mean"),
-        prefill_j_std=(col, "std"),
-        task_s=("task_s", "mean"),
-    ).reset_index()
-    return s
+def save(fig, outdir: Path, name: str) -> None:
+    fig.savefig(outdir / f"{name}.png", dpi=200, bbox_inches="tight")
+    fig.savefig(outdir / f"{name}.pdf", bbox_inches="tight")
+    plt.close(fig)
+
+
+def flag_spills(df: pd.DataFrame, frac: float) -> pd.Series:
+    """True for tasks whose prefill throughput collapsed relative to their group."""
+    tps = df["prefill_tokens"] / df["prefill_s"]
+    med = tps.groupby([df["turns"], df["cache"]]).transform("median")
+    return tps < frac * med
+
+
+def fit_two_term(calls: pd.DataFrame, model: dict) -> dict:
+    """prefill_s = overhead + flops / rate, fitted by least squares over all calls."""
+    flops = np.array([prefill_flops(int(n), int(L), **model)
+                      for n, L in zip(calls["prefill_tokens"], calls["context_len"])])
+    X = np.c_[np.ones(len(calls)), flops / 1e12]
+    y = calls["prefill_s"].to_numpy()
+    (alpha, beta), *_ = np.linalg.lstsq(X, y, rcond=None)
+    pred = X @ [alpha, beta]
+    r2 = 1 - ((y - pred) ** 2).sum() / ((y - y.mean()) ** 2).sum()
+    return {"overhead_s": float(alpha), "tflops_per_s": float(1 / beta), "r2": float(r2),
+            "n_calls": int(len(calls)), "flops": flops, "pred": pred}
 
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--runs", default="results/agent_runs.csv")
     p.add_argument("--baseline", default="results/baseline.csv")
-    p.add_argument("--energy", choices=["net", "raw"], default="net")
+    p.add_argument("--energy", choices=["raw", "net"], default="raw",
+                   help="raw (default) or idle-subtracted; net needs idle power measured at true idle")
+    p.add_argument("--outdir", default=None, help="default: <runs folder>/plots_<runs name>")
+    p.add_argument("--spill-frac", type=float, default=0.5)
+    p.add_argument("--layers", type=int, default=QWEN25_05B["layers"])
+    p.add_argument("--attn-dim", type=int, default=QWEN25_05B["attn_dim"])
+    p.add_argument("--linear-params", type=float, default=QWEN25_05B["linear_params"])
     args = p.parse_args()
 
     runs = Path(args.runs)
-    outdir = runs.parent
+    calls_path = runs.with_name(runs.stem + "_calls.csv")
+    outdir = Path(args.outdir) if args.outdir else runs.parent / f"plots_{runs.stem}"
+    outdir.mkdir(parents=True, exist_ok=True)
+    model = {"layers": args.layers, "attn_dim": args.attn_dim, "linear_params": args.linear_params}
+
     df = pd.read_csv(runs)
     df["tokens_match"] = df["tokens_match"].astype(str).str.lower().eq("true")
-    col = "prefill_j_net" if args.energy == "net" else "prefill_j"
-    s = summarize(df, col)
-    s.to_csv(outdir / "summary.csv", index=False)
+    sfx = "_net" if args.energy == "net" else ""
+    if args.energy == "net" and (df[f"prefill_j{sfx}"] < 0).any():
+        print("WARNING: negative idle-subtracted energies; idle power was probably measured above true idle. "
+              "Use --energy raw.")
+    df["spill"] = flag_spills(df, args.spill_frac)
+    if df["spill"].any():
+        print("Tasks with collapsed prefill throughput (kept in medians, left out of the fit):")
+        print(df.loc[df["spill"], ["turns", "cache", "repeat", "prefill_tokens", "prefill_s"]].to_string(index=False))
 
     c0, delta, gen = int(df["c0"].iloc[0]), int(df["delta"].iloc[0]), int(df["gen"].iloc[0])
-    turns = sorted(df["turns"].unique())
+    pre, task = f"prefill_j{sfx}", f"task_j{sfx}"
+    df["decode_e"] = df[task] - df[pre]
 
-    # --- figure 1: prefill energy vs turns ---------------------------------
-    fig, ax = plt.subplots(figsize=(8, 5))
-    for cache, color, label in [("off", GREY, "cache off"), ("on", CRIMSON, "cache on")]:
-        d = s[s["cache"] == cache].sort_values("turns")
-        if d.empty:
-            continue
-        ax.errorbar(d["turns"], d["prefill_j"], yerr=d["prefill_j_std"].fillna(0), marker="o",
-                    color=color, capsize=4, label=f"{label} (measured)")
-    ax.set_xlabel("turns per task (T)")
-    ax.set_ylabel(f"GPU prefill energy per task, J ({args.energy})")
-    ax.set_title(f"Prefill energy vs turns  (C0={c0}, Δ={delta}, gen={gen})")
-    ax.grid(alpha=0.3)
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(outdir / "prefill_vs_turns.png", dpi=200)
+    s = (df.groupby(["turns", "cache"])
+           .agg(n=("repeat", "size"), prefill_tokens=("prefill_tokens", "first"),
+                all_tokens_match=("tokens_match", "all"), prefill_j=(pre, "median"),
+                decode_j=("decode_e", "median"), task_j=(task, "median"),
+                prefill_s=("prefill_s", "median"), task_s=("task_s", "median"))
+           .reset_index())
+    s.to_csv(outdir / "summary.csv", index=False)
 
-    # --- figure 2: off/on ratio, measured vs predicted ---------------------
+    # two-term model, fitted per call (spilled tasks excluded)
+    fit = None
+    if calls_path.exists():
+        calls = pd.read_csv(calls_path)
+        bad = df.loc[df["spill"], ["turns", "cache", "repeat"]]
+        if not bad.empty:
+            calls = calls.merge(bad.assign(_bad=True), on=["turns", "cache", "repeat"], how="left")
+            calls = calls[calls["_bad"].isna()].drop(columns="_bad")
+        fit = fit_two_term(calls, model)
+        calls = calls.assign(flops=fit["flops"], pred=fit["pred"])
+        task_pred = (calls.groupby(["turns", "cache", "repeat"])["pred"].sum()
+                          .groupby(["turns", "cache"]).median())
+        json.dump({k: v for k, v in fit.items() if k not in ("flops", "pred")} | {"model": model},
+                  open(outdir / "fit.json", "w"), indent=2)
+
+        fig, ax = plt.subplots(figsize=(5, 3.4))
+        for cache, color, label in [("off", GREY, "cache off"), ("on", CRIMSON, "cache on")]:
+            d = calls[calls["cache"] == cache]
+            ax.scatter(d["flops"] / 1e12, d["prefill_s"] * 1000, s=6, alpha=0.5, color=color, label=label)
+        xs = np.linspace(0, calls["flops"].max() / 1e12, 50)
+        ax.plot(xs, (fit["overhead_s"] + xs / fit["tflops_per_s"]) * 1000, color=INK, lw=1,
+                label=f"{fit['overhead_s']*1000:.0f} ms + FLOPs / {fit['tflops_per_s']:.0f} TFLOP/s  "
+                      f"($R^2$ = {fit['r2']:.3f})")
+        ax.set_xlabel("prefill work per call (TFLOP)")
+        ax.set_ylabel("prefill time per call (ms)")
+        ax.legend(fontsize=8)
+        save(fig, outdir, "prefill_time_fit")
+
+    # ratios
     on = s[s["cache"] == "on"].set_index("turns")
     off = s[s["cache"] == "off"].set_index("turns")
-    both = sorted(set(on.index) & set(off.index))
-    rows = []
-    for T in both:
-        rows.append({
-            "turns": T,
-            "predicted_token_ratio": token_ratio(T, c0, delta, gen),
-            "measured_token_ratio": off.loc[T, "prefill_tokens"] / on.loc[T, "prefill_tokens"],
-            "measured_energy_ratio": (off.loc[T, "prefill_j"] / on.loc[T, "prefill_j"]) if on.loc[T, "prefill_j"] > 0 else float("nan"),
-        })
-    r = pd.DataFrame(rows)
-    if not r.empty:
-        fig, ax = plt.subplots(figsize=(8, 5))
-        ax.plot(r["turns"], r["predicted_token_ratio"], "--", color=GREY, marker="s", label="token ratio (LLM-predicted)")
-        ax.plot(r["turns"], r["measured_token_ratio"], ":", color="black", marker="x", label="token ratio (measured)")
-        ax.plot(r["turns"], r["measured_energy_ratio"], "-", color=CRIMSON, marker="o", label="energy ratio (measured)")
-        ax.set_xlabel("turns per task (T)")
-        ax.set_ylabel("cache off / cache on")
-        ax.set_title("Does energy follow tokens?")
-        ax.grid(alpha=0.3)
-        ax.legend()
-        fig.tight_layout()
-        fig.savefig(outdir / "ratio_vs_turns.png", dpi=200)
-        r.to_csv(outdir / "ratios.csv", index=False)
+    turns = sorted(set(on.index) & set(off.index))
+    r = pd.DataFrame({
+        "turns": turns,
+        "token_ratio": [off.loc[T, "prefill_tokens"] / on.loc[T, "prefill_tokens"] for T in turns],
+        "model_time_ratio": [task_pred.loc[(T, "off")] / task_pred.loc[(T, "on")] for T in turns] if fit else np.nan,
+        "time_ratio": [off.loc[T, "prefill_s"] / on.loc[T, "prefill_s"] for T in turns],
+        "prefill_energy_ratio": [off.loc[T, "prefill_j"] / on.loc[T, "prefill_j"] for T in turns],
+        "task_energy_ratio": [off.loc[T, "task_j"] / on.loc[T, "task_j"] for T in turns],
+        "decode_share_cache_on": [on.loc[T, "decode_j"] / on.loc[T, "task_j"] for T in turns],
+    })
+    r.to_csv(outdir / "ratios.csv", index=False)
 
-    # --- figure 3: baseline -------------------------------------------------
+    def draw_ratios(ax, small=False):
+        ms = 3 if small else 5
+        ax.plot(r["turns"], r["token_ratio"], "--", color=GREY, marker="s", ms=ms, label="prefill tokens (token model)")
+        if fit:
+            ax.plot(r["turns"], r["model_time_ratio"], ":", color=INK, marker="^", ms=ms, label="prefill time, two-term model")
+        ax.plot(r["turns"], r["time_ratio"], "-", color=INK, marker="o", ms=ms, label="prefill time, measured")
+        ax.plot(r["turns"], r["prefill_energy_ratio"], "-", color=CRIMSON, marker="o", ms=ms, label="prefill energy, measured")
+        ax.plot(r["turns"], r["task_energy_ratio"], "-", color=SAND, marker="D", ms=ms, label="whole-task energy, measured")
+        ax.set_xticks(r["turns"])
+        ax.set_xlabel("turns per task $T$")
+        ax.set_ylabel("cache off / cache on (×)")
+        ax.set_ylim(bottom=0)
+
+    def draw_breakdown(ax):
+        x = np.arange(len(turns))
+        w = 0.38
+        for i, (cache, hatch) in enumerate([("off", None), ("on", "///")]):
+            d = s[s["cache"] == cache].set_index("turns").loc[turns]
+            xi = x + (i - 0.5) * w
+            ax.bar(xi, d["prefill_j"] / 1000, w, color=CRIMSON, hatch=hatch, edgecolor="white", lw=0.5,
+                   label=f"prefill, cache {cache}")
+            ax.bar(xi, d["decode_j"] / 1000, w, bottom=d["prefill_j"] / 1000, color=SAND, hatch=hatch,
+                   edgecolor="white", lw=0.5, label=f"decode, cache {cache}")
+        ax.set_xticks(x, [str(T) for T in turns])
+        ax.set_xlabel("turns per task $T$ (left bar: cache off, right: cache on)")
+        ax.set_ylabel("energy per task (kJ)")
+        ax.grid(axis="x", visible=False)
+
+    fig, ax = plt.subplots(figsize=(6, 4))
+    draw_ratios(ax)
+    ax.legend(fontsize=8)
+    ax.set_title(f"Cache-off / cache-on ($C_0$={c0}, $\\Delta$={delta}, gen={gen})", fontsize=10)
+    save(fig, outdir, "ratios")
+
+    fig, ax = plt.subplots(figsize=(6, 4))
+    draw_breakdown(ax)
+    ax.legend(fontsize=8, ncol=2)
+    save(fig, outdir, "energy_breakdown")
+
+    # one-column figure for the paper: (a) ratios, (b) breakdown
+    with plt.rc_context({"font.size": 8, "axes.labelsize": 8, "xtick.labelsize": 7, "ytick.labelsize": 7}):
+        fig, (a1, a2) = plt.subplots(2, 1, figsize=(3.4, 3.35), gridspec_kw={"height_ratios": [1.2, 1]})
+        draw_ratios(a1, small=True)
+        a1.set_ylim(0, max(r["token_ratio"].max() * 1.5, 1))
+        a1.legend(fontsize=6, loc="upper left", ncol=2, handlelength=1.8, columnspacing=0.8, labelspacing=0.3)
+        a1.set_title("(a) cache-off / cache-on ratios", fontsize=8, loc="left")
+        draw_breakdown(a2)
+        a2.set_xlabel("turns per task $T$ (left bar: cache off, right: cache on)", fontsize=7)
+        a2.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=CRIMSON), plt.Rectangle((0, 0), 1, 1, color=SAND)],
+                  labels=["prefill", "decode"], fontsize=6.5, loc="upper left")
+        a2.set_title("(b) energy per task (median of runs)", fontsize=8, loc="left")
+        fig.tight_layout(h_pad=0.6)
+        fig.savefig(outdir / "paper_figure.pdf", bbox_inches="tight")
+        fig.savefig(outdir / "paper_figure.png", dpi=250, bbox_inches="tight")
+        plt.close(fig)
+
+    # baseline
     bpath = Path(args.baseline)
     if bpath.exists():
         b = pd.read_csv(bpath)
         bcol = "j_per_token_net" if args.energy == "net" else "j_per_token"
-        bs = b.groupby("batch")[bcol].agg(["mean", "std"]).reset_index()
-        fig, ax = plt.subplots(figsize=(6, 4))
-        ax.errorbar(bs["batch"], bs["mean"] * 1000, yerr=bs["std"].fillna(0) * 1000, marker="o", color=CRIMSON, capsize=4)
+        bs = b.groupby("batch")[bcol].median().reset_index()
+        fig, ax = plt.subplots(figsize=(5, 3.4))
+        ax.plot(bs["batch"], bs[bcol] * 1000, marker="o", color=CRIMSON)
         ax.set_xscale("log", base=2)
+        ax.set_xticks(bs["batch"], [str(v) for v in bs["batch"]])
         ax.set_xlabel("batch size")
         ax.set_ylabel(f"mJ per generated token ({args.energy})")
-        ax.set_title("Baseline: energy per token vs batch (measured)")
-        ax.grid(alpha=0.3)
-        fig.tight_layout()
-        fig.savefig(outdir / "baseline.png", dpi=200)
+        ax.set_ylim(bottom=0)
+        save(fig, outdir, "baseline")
 
-    # --- table -----------------------------------------------------------------
-    print("| T | tokens off (meas / pred) | tokens on (meas / pred) | J off | J on | energy ratio | predicted token ratio |")
+    # table
+    print(f"\nMedians over repeats, energy = {args.energy}. Output: {outdir}")
+    if fit:
+        print(f"Two-term fit: {fit['overhead_s']*1000:.1f} ms per call + FLOPs at {fit['tflops_per_s']:.1f} TFLOP/s, "
+              f"R^2 = {fit['r2']:.3f} over {fit['n_calls']} calls")
+    print("\n| T | token ratio | model time ratio | time ratio | prefill energy ratio | task energy ratio | decode share (cache on) |")
     print("|---|---|---|---|---|---|---|")
-    for T in turns:
-        def cell(cache, key):
-            d = s[(s["turns"] == T) & (s["cache"] == cache)]
-            return d[key].iloc[0] if not d.empty else float("nan")
-        e_off, e_on = cell("off", "prefill_j"), cell("on", "prefill_j")
-        ratio = e_off / e_on if e_on and e_on == e_on and e_on > 0 else float("nan")
-        print(f"| {T} | {cell('off', 'prefill_tokens'):.0f} / {cell('off', 'predicted_tokens'):.0f} "
-              f"| {cell('on', 'prefill_tokens'):.0f} / {cell('on', 'predicted_tokens'):.0f} "
-              f"| {e_off:.2f} | {e_on:.2f} | {ratio:.2f} | {token_ratio(T, c0, delta, gen):.2f} |")
+    for _, row in r.iterrows():
+        print(f"| {row.turns:.0f} | {row.token_ratio:.2f} | {row.model_time_ratio:.2f} | {row.time_ratio:.2f} | "
+              f"{row.prefill_energy_ratio:.2f} | {row.task_energy_ratio:.2f} | {row.decode_share_cache_on:.0%} |")
     if not df["tokens_match"].all():
         print("\nWARNING: some runs processed a different number of prefill tokens than predicted.")
     return 0
