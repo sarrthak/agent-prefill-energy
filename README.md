@@ -60,6 +60,30 @@ If a run stops partway (crash, Ctrl+C), add `--resume` to the same command: it k
 
 Add `--smi-check` to step 2 to log an independent energy estimate from `nvidia-smi` alongside NVML. `--gen 0` reproduces the slide formula exactly.
 
+## Agent benchmark: Fernandez et al.'s workloads as agents
+
+Fernandez et al. (ACL 2025) measure single LLM requests on IMDB, WMT-14, CNN/DailyMail, Wikitext-2 and the BurstGPT and Azure traces. `run_agent_bench.py` turns each into a multi-turn agent: every turn appends a tool output whose length is sampled from the workload's input lengths, prefills, and generates a reply sampled from its output lengths (`agent_energy/workloads.py`). It then crosses profile × prefix cache (off/on) × concurrent agents (batch 1 and 4).
+
+| profile | agent role | lengths from |
+|---|---|---|
+| `synthetic` | fixed-length agent | 500 tool / 32 reply tokens (the original experiment) |
+| `azure-code` | coding agent | Azure 2023 code trace (bundled) |
+| `azure-conv` | chat agent | Azure 2023 conversation trace (bundled) |
+| `burstgpt` | assistant agent | BurstGPT conversation log (bundled sample) |
+| `imdb` | router / classifier | IMDB reviews → 2-token label |
+| `cnn-dailymail` | research / summariser | articles → highlights |
+| `wmt14` | translator | German → English sentences |
+| `wikitext2` | writer | paragraph → next paragraph |
+
+```bash
+pip install datasets
+python prepare_workloads.py      # token lengths for the four datasets (streams ~2,000 examples each)
+python run_agent_bench.py        # ~45 min on an RTX 4070 Laptop GPU; --quick for ~6 min
+python plot_bench.py             # results/plots_agent_bench/: summary table, figures
+```
+
+Metering is tighter than in the first experiment: idle power is read before the model loads, and each task gets one energy window around the whole task, which avoids the counter's coarse updates on short calls. Lengths are capped (`--max-delta 2048`, `--max-gen 256`) so 10-turn tasks stay under the model's 32k context and an 8 GB GPU.
+
 Outputs in `results/`:
 
 | file | contents |

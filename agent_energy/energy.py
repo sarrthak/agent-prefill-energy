@@ -35,6 +35,28 @@ class NullMeter:
         pass
 
 
+class TimeMeter:
+    """Stand-in for CPU smoke tests: 'energy' = elapsed seconds x a fixed wattage.
+    Not a measurement; it only lets the pipeline and plots run without a GPU."""
+    mode = "cpu-time-proxy"
+
+    def __init__(self, watts: float = 1.0):
+        self.watts = watts
+        self._t0 = 0.0
+
+    def start(self) -> None:
+        self._t0 = time.perf_counter()
+
+    def stop(self) -> float:
+        return (time.perf_counter() - self._t0) * self.watts
+
+    def idle_power(self, seconds: float = 0.0) -> float:
+        return 0.0
+
+    def close(self) -> None:
+        pass
+
+
 class NvmlMeter:
     """Energy in joules between start() and stop()."""
 

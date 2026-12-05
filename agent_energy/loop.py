@@ -108,24 +108,43 @@ def _random_ids(n: int, vocab: int, gen: torch.Generator) -> torch.Tensor:
     return torch.randint(low, vocab, (n,), generator=gen)
 
 
-@torch.inference_mode()
 def run_task(model, cfg: TaskConfig, cache: bool, meter, device: torch.device) -> TaskResult:
-    vocab = model.config.vocab_size
-    rng = torch.Generator().manual_seed(cfg.seed)
+    """Fixed-length agent task (the original experiment)."""
+    from agent_energy.workloads import synthetic
+    wl = synthetic(cfg.turns, cfg.c0, cfg.delta, cfg.gen)
+    return run_workload(model, wl, cache=cache, meter=meter, device=device, batch=1, seed=cfg.seed)
 
-    context = _random_ids(cfg.c0, vocab, rng)
+
+@torch.inference_mode()
+def run_workload(model, wl, cache: bool, meter, device: torch.device, batch: int = 1, seed: int = 0) -> TaskResult:
+    """Run `batch` agents in lockstep through workload `wl`.
+
+    The agents share per-turn lengths (so no padding is needed) but get
+    different random token ids. Energy and token counts in the result are for
+    the whole batch; prefill_tokens per call is per agent.
+    With batch == 1, `generated` holds one token list per turn; otherwise one
+    list of per-agent token lists per turn.
+    """
+    vocab = model.config.vocab_size
+    rng = torch.Generator().manual_seed(seed)
+
+    def fresh(n: int) -> torch.Tensor:
+        return torch.stack([_random_ids(n, vocab, rng) for _ in range(batch)])  # (batch, n)
+
+    context = fresh(wl.c0)
     past = None
     cached_len = 0  # number of context tokens whose K/V are in `past`
     result = TaskResult(cache=cache)
     last_logit = _last_logit_kwargs(model)
 
-    for t in range(1, cfg.turns + 1):
-        context = torch.cat([context, _random_ids(cfg.delta, vocab, rng)])
+    for t in range(1, wl.turns + 1):
+        context = torch.cat([context, fresh(wl.deltas[t - 1])], dim=1)
+        n_gen = wl.gens[t - 1]
 
         if not cache:
             past = None
             cached_len = 0
-        new_ids = context[cached_len:].unsqueeze(0).to(device)
+        new_ids = context[:, cached_len:].to(device)
 
         # ---- prefill ----
         _sync(device)
@@ -137,38 +156,41 @@ def run_task(model, cfg: TaskConfig, cache: bool, meter, device: torch.device) -
         prefill_s = time.perf_counter() - t0
         prefill_j = meter.stop()
         past = out.past_key_values
-        tok = out.logits[0, -1].argmax()
+        tok = out.logits[:, -1].argmax(-1)  # (batch,)
         del out
 
         # ---- decode ----
         generated = []
         meter.start()
         t0 = time.perf_counter()
-        for i in range(cfg.gen):
+        for _ in range(n_gen):
             generated.append(tok)
             # feeding the token puts its K/V in the cache; the last step only
             # completes the cache so the next call starts from a full prefix
-            out = model(input_ids=tok.view(1, 1), past_key_values=past, use_cache=True)
+            out = model(input_ids=tok.view(batch, 1), past_key_values=past, use_cache=True)
             past = out.past_key_values
-            tok = out.logits[0, -1].argmax()
+            tok = out.logits[:, -1].argmax(-1)
             del out
         _sync(device)
         decode_s = time.perf_counter() - t0
         decode_j = meter.stop()
 
-        gen_ids = torch.stack(generated).cpu() if generated else torch.empty(0, dtype=context.dtype)
+        if generated:
+            gen_ids = torch.stack(generated, dim=1).cpu().to(context.dtype)  # (batch, n_gen)
+        else:
+            gen_ids = torch.empty((batch, 0), dtype=context.dtype)
         result.calls.append(CallRecord(
             turn=t,
-            context_len=int(context.numel()),
+            context_len=int(context.shape[1]),
             prefill_tokens=int(new_ids.shape[1]),
-            decode_steps=cfg.gen,
+            decode_steps=n_gen,
             prefill_j=prefill_j,
             decode_j=decode_j,
             prefill_s=prefill_s,
             decode_s=decode_s,
         ))
-        result.generated.append(gen_ids.tolist())
-        context = torch.cat([context, gen_ids.to(context.dtype)])
-        cached_len = int(context.numel())
+        result.generated.append(gen_ids[0].tolist() if batch == 1 else gen_ids.tolist())
+        context = torch.cat([context, gen_ids], dim=1)
+        cached_len = int(context.shape[1])
 
     return result
